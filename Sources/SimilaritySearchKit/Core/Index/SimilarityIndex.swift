@@ -31,10 +31,25 @@ public class SimilarityIndex: Identifiable, Hashable {
     // MARK: - Properties
 
 	/// A unique identifier
-	public var id: UUID = UUID()
-	
+    public var id: UUID = UUID()
+    
+    /// Synchronization primitive protecting access to `indexItemsStorage`.
+    private let indexItemsLock = NSLock()
+    /// Backing storage for index items.
+    private var indexItemsStorage: [IndexItem] = []
     /// The items stored in the index.
-    public var indexItems: [IndexItem] = []
+    public var indexItems: [IndexItem] {
+        get {
+            indexItemsLock.lock()
+            defer { indexItemsLock.unlock() }
+            return indexItemsStorage
+        }
+        set {
+            indexItemsLock.lock()
+            indexItemsStorage = newValue
+            indexItemsLock.unlock()
+        }
+    }
 
     /// The dimension of the embeddings in the index.
     /// Used to validate emebdding updates
@@ -161,7 +176,8 @@ public class SimilarityIndex: Identifiable, Hashable {
         var indexIds: [String] = []
         var indexEmbeddings: [[Float]] = []
 
-        indexItems.forEach { item in
+        let itemsSnapshot = indexItems
+        itemsSnapshot.forEach { item in
             indexIds.append(item.id)
             indexEmbeddings.append(item.embedding)
         }
@@ -227,8 +243,10 @@ extension SimilarityIndex {
     public func addItem(id: String, text: String, metadata: [String: String], embedding: [Float]? = nil) async {
         let embeddingResult = await getEmbedding(for: text, embedding: embedding)
 
-        let item = IndexItem(id: id, text: text, embedding: embeddingResult, metadata: metadata)
-        indexItems.append(item)
+          let item = IndexItem(id: id, text: text, embedding: embeddingResult, metadata: metadata)
+          indexItemsLock.lock()
+          indexItemsStorage.append(item)
+          indexItemsLock.unlock()
     }
 
     public func addItems(ids: [String], texts: [String], metadata: [[String: String]], embeddings: [[Float]?]? = nil, onProgress: ((String) -> Void)? = nil) async {
@@ -270,11 +288,16 @@ extension SimilarityIndex {
     // MARK: Read
 
     public func getItem(id: String) -> IndexItem? {
-        return indexItems.first { $0.id == id }
+          indexItemsLock.lock()
+          defer { indexItemsLock.unlock() }
+          return indexItemsStorage.first { $0.id == id }
     }
 
     public func sample(_ count: Int) -> [IndexItem]? {
-        return Array(indexItems.prefix(upTo: count))
+          indexItemsLock.lock()
+          let result = Array(indexItemsStorage.prefix(upTo: count))
+          indexItemsLock.unlock()
+          return result
     }
 
     // MARK: Update
@@ -286,20 +309,22 @@ extension SimilarityIndex {
         }
 
         // Find the item with the specified id
-        if let index = indexItems.firstIndex(where: { $0.id == id }) {
+          indexItemsLock.lock()
+          defer { indexItemsLock.unlock() }
+          if let index = indexItemsStorage.firstIndex(where: { $0.id == id }) {
             // Update the text if provided
             if let text = text {
-                indexItems[index].text = text
+                  indexItemsStorage[index].text = text
             }
 
             // Update the embedding if provided
             if let embedding = embedding {
-                indexItems[index].embedding = embedding
+                  indexItemsStorage[index].embedding = embedding
             }
 
             // Update the metadata if provided
             if let metadata = metadata {
-                indexItems[index].metadata = metadata
+                  indexItemsStorage[index].metadata = metadata
             }
         }
     }
@@ -307,11 +332,15 @@ extension SimilarityIndex {
     // MARK: Delete
 
     public func removeItem(id: String) {
-        indexItems.removeAll { $0.id == id }
+          indexItemsLock.lock()
+          indexItemsStorage.removeAll { $0.id == id }
+          indexItemsLock.unlock()
     }
 
     public func removeAll() {
-        indexItems.removeAll()
+          indexItemsLock.lock()
+          indexItemsStorage.removeAll()
+          indexItemsLock.unlock()
     }
 }
 
@@ -331,7 +360,7 @@ extension SimilarityIndex {
             basePath = try getDefaultStoragePath()
         }
 
-        let savedVectorStore = try vectorStore.saveIndex(items: indexItems, to: basePath, as: indexName)
+          let savedVectorStore = try vectorStore.saveIndex(items: indexItems, to: basePath, as: indexName)
 
 		let bundleId: String = Bundle.main.bundleIdentifier ?? "com.similarity-search-kit.logger"
 		let logger: Logger = Logger(subsystem: bundleId, category: "similarityIndexSave")
@@ -341,8 +370,9 @@ extension SimilarityIndex {
 
     public func loadIndex(fromDirectory path: URL? = nil, name: String? = nil) throws -> [IndexItem]? {
         if let indexPath = try getIndexPath(fromDirectory: path, name: name) {
-            indexItems = try vectorStore.loadIndex(from: indexPath)
-            return indexItems
+              let loadedItems = try vectorStore.loadIndex(from: indexPath)
+              indexItems = loadedItems
+              return loadedItems
         }
 
         return nil
@@ -385,7 +415,8 @@ extension SimilarityIndex {
     public func estimatedSizeInBytes() -> Int {
         var totalSize = 0
 
-        for item in indexItems {
+          let itemsSnapshot = indexItems
+          for item in itemsSnapshot {
             // Calculate the size of 'id' property
             let idSize = item.id.utf8.count
 
